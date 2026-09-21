@@ -19,6 +19,255 @@
 
 VK_CB_FUNC_DEF(vk_tex_deref);
 
+const struct vk_ycbcr_sampler *vk_ycbcr_sampler_find(pl_gpu gpu,
+                                                     uint64_t signature)
+{
+    struct pl_vk *p = PL_PRIV(gpu);
+    const struct vk_ycbcr_sampler *sampler;
+
+    pl_mutex_lock(&p->ycbcr_lock);
+    for (sampler = p->ycbcr_samplers; sampler; sampler = sampler->next) {
+        if (sampler->signature == signature)
+            break;
+    }
+    pl_mutex_unlock(&p->ycbcr_lock);
+    return sampler;
+}
+
+static bool ycbcr_params_equal(const struct vk_ycbcr_sampler *a,
+                               VkFormat format,
+                               VkImageUsageFlags usage,
+                               const struct pl_vulkan_ycbcr_params *b)
+{
+    const struct pl_vulkan_ycbcr_params *params = &a->params;
+    return a->format == format &&
+           a->usage == usage &&
+           params->external_format == b->external_format &&
+           !memcmp(&params->components, &b->components,
+                   sizeof(params->components)) &&
+           params->model == b->model &&
+           params->range == b->range &&
+           params->x_chroma_offset == b->x_chroma_offset &&
+           params->y_chroma_offset == b->y_chroma_offset &&
+           params->chroma_filter == b->chroma_filter &&
+           params->separate_reconstruction_filter ==
+               b->separate_reconstruction_filter &&
+           params->force_explicit_reconstruction ==
+               b->force_explicit_reconstruction &&
+           params->sample_depth == b->sample_depth;
+}
+
+#ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
+static bool vk_has_extension(struct vk_ctx *vk, const char *name)
+{
+    for (int i = 0; i < vk->exts.num; i++) {
+        if (strcmp(vk->exts.elem[i], name) == 0)
+            return true;
+    }
+    return false;
+}
+#endif
+
+static uint32_t external_ycbcr_descriptor_count(struct vk_ctx *vk)
+{
+#ifdef VK_KHR_MAINTENANCE_6_EXTENSION_NAME
+    bool maintenance6 =
+        vk_has_extension(vk, VK_KHR_MAINTENANCE_6_EXTENSION_NAME);
+#ifdef VK_API_VERSION_1_4
+    maintenance6 |= vk->api_ver >= VK_API_VERSION_1_4;
+#endif
+    if (maintenance6) {
+        VkPhysicalDeviceMaintenance6PropertiesKHR maintenance6_props = {
+            .sType =
+                VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_6_PROPERTIES_KHR,
+        };
+        VkPhysicalDeviceProperties2 properties = {
+            .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+            .pNext = &maintenance6_props,
+        };
+        vk->GetPhysicalDeviceProperties2(vk->physd, &properties);
+        if (maintenance6_props.maxCombinedImageSamplerDescriptorCount)
+            return maintenance6_props.maxCombinedImageSamplerDescriptorCount;
+    }
+#endif
+
+    // External formats did not expose an exact descriptor count before
+    // maintenance6. Four covers the implementation-defined YCbCr planes plus
+    // the optional alpha component.
+    return 4;
+}
+
+static uint32_t ycbcr_descriptor_count(pl_gpu gpu, VkFormat format,
+                                       VkImageUsageFlags usage)
+{
+    struct pl_vk *p = PL_PRIV(gpu);
+    struct vk_ctx *vk = p->vk;
+    if (format == VK_FORMAT_UNDEFINED)
+        return external_ycbcr_descriptor_count(vk);
+
+    VkSamplerYcbcrConversionImageFormatProperties ycbcr = {
+        .sType =
+            VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES,
+    };
+    VkImageFormatProperties2 properties = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
+        .pNext = &ycbcr,
+    };
+    VkPhysicalDeviceImageFormatInfo2 info = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+        .format = format,
+        .type = VK_IMAGE_TYPE_2D,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = usage,
+    };
+    VkResult res = vk->GetPhysicalDeviceImageFormatProperties2(
+        vk->physd, &info, &properties);
+    if (res != VK_SUCCESS) {
+        PL_ERR(gpu, "Failed querying YCbCr descriptor count for format %s: %s",
+               vk_fmt_name(format), vk_res_str(res));
+        return 0;
+    }
+    if (!ycbcr.combinedImageSamplerDescriptorCount) {
+        PL_ERR(gpu, "Driver returned no YCbCr descriptors for format %s",
+               vk_fmt_name(format));
+        return 0;
+    }
+    return ycbcr.combinedImageSamplerDescriptorCount;
+}
+
+void vk_ycbcr_sampler_destroy(struct vk_ctx *vk, struct vk_ycbcr_sampler *sampler)
+{
+    for (enum pl_tex_sample_mode s = 0; s < PL_TEX_SAMPLE_MODE_COUNT; s++)
+        vk->DestroySampler(vk->dev, sampler->samplers[s], PL_VK_ALLOC);
+    vk->DestroySamplerYcbcrConversion(vk->dev, sampler->nearest_conversion,
+                                      PL_VK_ALLOC);
+    vk->DestroySamplerYcbcrConversion(vk->dev, sampler->conversion, PL_VK_ALLOC);
+}
+
+static const struct vk_ycbcr_sampler *vk_ycbcr_sampler_get(
+    pl_gpu gpu, VkFormat format, VkImageUsageFlags usage,
+    const struct pl_vulkan_ycbcr_params *params)
+{
+    struct pl_vk *p = PL_PRIV(gpu);
+    struct vk_ctx *vk = p->vk;
+
+    const VkPhysicalDeviceVulkan11Features *core = vk_find_struct(
+        &vk->features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES);
+    const VkPhysicalDeviceSamplerYcbcrConversionFeatures *feature = vk_find_struct(
+        &vk->features, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLER_YCBCR_CONVERSION_FEATURES);
+    if (!(core && core->samplerYcbcrConversion) &&
+        !(feature && feature->samplerYcbcrConversion))
+    {
+        PL_ERR(gpu, "The Vulkan device did not enable sampler YCbCr conversion");
+        return NULL;
+    }
+
+    const struct vk_ycbcr_sampler *entry;
+    pl_mutex_lock(&p->ycbcr_lock);
+    for (entry = p->ycbcr_samplers; entry; entry = entry->next) {
+        if (ycbcr_params_equal(entry, format, usage, params))
+            goto done;
+    }
+
+    uint32_t descriptor_count = ycbcr_descriptor_count(gpu, format, usage);
+    if (!descriptor_count)
+        goto done;
+
+    struct vk_ycbcr_sampler sampler = {
+        .next = p->ycbcr_samplers,
+        .signature = ++p->next_sampler_signature,
+        .format = format,
+        .usage = usage,
+        .params = *params,
+        .descriptor_count = descriptor_count,
+    };
+    if (!sampler.signature)
+        sampler.signature = ++p->next_sampler_signature;
+
+    const struct {
+        VkStructureType sType;
+        const void *pNext;
+        uint64_t externalFormat;
+    } external_format = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_FORMAT_ANDROID,
+        .externalFormat = params->external_format,
+    };
+    const VkSamplerYcbcrConversionCreateInfo conversion_info = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_CREATE_INFO,
+        .pNext = params->external_format ? &external_format : NULL,
+        .format = format,
+        .ycbcrModel = params->model,
+        .ycbcrRange = params->range,
+        .components = params->components,
+        .xChromaOffset = params->x_chroma_offset,
+        .yChromaOffset = params->y_chroma_offset,
+        .chromaFilter = params->chroma_filter,
+        .forceExplicitReconstruction =
+            params->force_explicit_reconstruction,
+    };
+    VkResult res = vk->CreateSamplerYcbcrConversion(
+        vk->dev, &conversion_info, PL_VK_ALLOC, &sampler.conversion);
+    if (res != VK_SUCCESS)
+        goto error;
+
+    if (!params->separate_reconstruction_filter &&
+        params->chroma_filter == VK_FILTER_LINEAR)
+    {
+        // Without separate reconstruction, nearest sampling needs its own
+        // conversion and matching image view even if linear is also supported.
+        VkSamplerYcbcrConversionCreateInfo nearest_info = conversion_info;
+        nearest_info.chromaFilter = VK_FILTER_NEAREST;
+        res = vk->CreateSamplerYcbcrConversion(
+            vk->dev, &nearest_info, PL_VK_ALLOC, &sampler.nearest_conversion);
+        if (res != VK_SUCCESS)
+            goto error;
+    }
+
+    VkSamplerYcbcrConversionInfo sampler_conversion = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
+    };
+    for (enum pl_tex_sample_mode s = 0;
+         s < PL_TEX_SAMPLE_MODE_COUNT; s++) {
+        VkFilter filter = s == PL_TEX_SAMPLE_LINEAR
+            ? VK_FILTER_LINEAR
+            : VK_FILTER_NEAREST;
+        sampler_conversion.conversion = sampler.conversion;
+        if (!params->separate_reconstruction_filter && filter != params->chroma_filter)
+        {
+            if (!sampler.nearest_conversion)
+                continue;
+            sampler_conversion.conversion = sampler.nearest_conversion;
+        }
+        const VkSamplerCreateInfo sampler_info = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .pNext = &sampler_conversion,
+            .magFilter = filter,
+            .minFilter = filter,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .maxAnisotropy = 1.0,
+        };
+        res = vk->CreateSampler(vk->dev, &sampler_info, PL_VK_ALLOC,
+                                &sampler.samplers[s]);
+        if (res != VK_SUCCESS)
+            goto error;
+    }
+
+    p->ycbcr_samplers = pl_memdup_ptr(NULL, &sampler);
+    entry = p->ycbcr_samplers;
+    goto done;
+
+error:
+    vk_ycbcr_sampler_destroy(vk, &sampler);
+    PL_ERR(gpu, "Failed creating YCbCr sampler: %s",
+           vk_res_str(res));
+done:
+    pl_mutex_unlock(&p->ycbcr_lock);
+    return entry;
+}
+
 void vk_tex_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_tex tex,
                     VkPipelineStageFlags2 stage, VkAccessFlags2 access,
                     VkImageLayout layout, uint32_t qf)
@@ -72,10 +321,12 @@ void vk_tex_barrier(pl_gpu gpu, struct vk_cmd *cmd, pl_tex tex,
         barr.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     }
 
-    // A synchronization point without any access stage of its own has to
-    // wait for all commands instead, a wait limited to no stage orders nothing
+    // Ownership transfers are not scoped to a pipeline stage. External
+    // dependencies must complete before an acquire, including its layout
+    // transition. A synchronization point with no access stage also needs
+    // an all-commands wait; waiting at NONE orders nothing.
     VkPipelineStageFlags2 wait_stage = stage;
-    if (wait_stage == VK_PIPELINE_STAGE_2_NONE)
+    if (is_xfer || wait_stage == VK_PIPELINE_STAGE_2_NONE)
         wait_stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
 
     if (tex_vk->ext_deps.num) {
@@ -115,6 +366,7 @@ static void vk_tex_destroy(pl_gpu gpu, struct pl_tex_t *tex)
     struct pl_tex_vk *tex_vk = PL_PRIV(tex);
 
     vk->DestroyFramebuffer(vk->dev, tex_vk->framebuffer, PL_VK_ALLOC);
+    vk->DestroyImageView(vk->dev, tex_vk->ycbcr_nearest_view, PL_VK_ALLOC);
     vk->DestroyImageView(vk->dev, tex_vk->view, PL_VK_ALLOC);
     for (int i = 0; i < tex_vk->num_planes; i++)
         vk_tex_deref(gpu, tex->planes[i]);
@@ -138,7 +390,8 @@ void vk_tex_deref(pl_gpu gpu, pl_tex tex)
 
 
 // Initializes non-VkImage values like the image view, framebuffers, etc.
-static bool vk_init_image(pl_gpu gpu, pl_tex tex, pl_debug_tag debug_tag)
+static bool vk_init_image(pl_gpu gpu, pl_tex tex,
+                          const struct vk_ycbcr_sampler *ycbcr, pl_debug_tag debug_tag)
 {
     struct pl_vk *p = PL_PRIV(gpu);
     struct vk_ctx *vk = p->vk;
@@ -183,9 +436,18 @@ static bool vk_init_image(pl_gpu gpu, pl_tex tex, pl_debug_tag debug_tag)
             .usage = tex_vk->usage_flags & view_whitelist,
         };
 
+        VkSamplerYcbcrConversionInfo conversion_info = {
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_INFO,
+        };
+        if (ycbcr) {
+            conversion_info.conversion = ycbcr->conversion;
+            conversion_info.pNext = &usage_info;
+        }
+
         const VkImageViewCreateInfo vinfo = {
             .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-            .pNext = &usage_info,
+            .pNext = ycbcr ? (void *) &conversion_info
+                           : (void *) &usage_info,
             .image = tex_vk->img,
             .viewType = viewType[tex_vk->type],
             .format = tex_vk->img_fmt,
@@ -198,6 +460,12 @@ static bool vk_init_image(pl_gpu gpu, pl_tex tex, pl_debug_tag debug_tag)
 
         VK(vk->CreateImageView(vk->dev, &vinfo, PL_VK_ALLOC, &tex_vk->view));
         PL_VK_NAME(IMAGE_VIEW, tex_vk->view, debug_tag);
+        if (ycbcr && ycbcr->nearest_conversion) {
+            conversion_info.conversion = ycbcr->nearest_conversion;
+            VK(vk->CreateImageView(vk->dev, &vinfo, PL_VK_ALLOC,
+                                   &tex_vk->ycbcr_nearest_view));
+            PL_VK_NAME(IMAGE_VIEW, tex_vk->ycbcr_nearest_view, debug_tag);
+        }
     }
 
     if (params->renderable) {
@@ -618,7 +886,7 @@ pl_tex vk_tex_create(pl_gpu gpu, const struct pl_tex_params *params)
         tex->params.host_readable   = false;
     }
 
-    if (!vk_init_image(gpu, tex, debug_tag))
+    if (!vk_init_image(gpu, tex, NULL, debug_tag))
         goto error;
 
     if (params->export_handle)
@@ -1306,11 +1574,39 @@ skip_blocking:
 pl_tex pl_vulkan_wrap(pl_gpu gpu, const struct pl_vulkan_wrap_params *params)
 {
     pl_fmt fmt = NULL;
-    for (int i = 0; i < gpu->num_formats; i++) {
-        const struct vk_format **vkfmt = PL_PRIV(gpu->formats[i]);
-        if ((*vkfmt)->tfmt == params->format) {
-            fmt = gpu->formats[i];
-            break;
+    const struct vk_ycbcr_sampler *ycbcr = NULL;
+    if (params->ycbcr) {
+        bool external = params->format == VK_FORMAT_UNDEFINED;
+        if (external != !!params->ycbcr->external_format ||
+            params->ycbcr->sample_depth <= 0 ||
+            !(params->usage & VK_IMAGE_USAGE_SAMPLED_BIT) ||
+            (params->aspect &&
+             params->aspect != VK_IMAGE_ASPECT_COLOR_BIT)) {
+            PL_ERR(gpu, "Invalid YCbCr wrap parameters");
+            return NULL;
+        }
+        fmt = pl_find_fmt(gpu, PL_FMT_UNORM, 4,
+                          params->ycbcr->sample_depth, 0,
+                          PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+        if (!fmt) {
+            // The format is only a shader-interface description for the
+            // opaque external image. A floating-point sampler has identical
+            // GLSL semantics and is a valid fallback when no sufficiently
+            // precise four-component UNORM format is advertised.
+            fmt = pl_find_fmt(gpu, PL_FMT_FLOAT, 4,
+                              params->ycbcr->sample_depth, 0,
+                              PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR);
+        }
+        if (fmt)
+            ycbcr = vk_ycbcr_sampler_get(gpu, params->format, params->usage,
+                                         params->ycbcr);
+    } else {
+        for (int i = 0; i < gpu->num_formats; i++) {
+            const struct vk_format **vkfmt = PL_PRIV(gpu->formats[i]);
+            if ((*vkfmt)->tfmt == params->format) {
+                fmt = gpu->formats[i];
+                break;
+            }
         }
     }
 
@@ -1319,6 +1615,8 @@ pl_tex pl_vulkan_wrap(pl_gpu gpu, const struct pl_vulkan_wrap_params *params)
                "with format %s", vk_fmt_name(params->format));
         return NULL;
     }
+    if (params->ycbcr && !ycbcr)
+        return NULL;
 
     VkImageUsageFlags usage = params->usage;
     if (fmt->num_planes)
@@ -1340,6 +1638,8 @@ pl_tex pl_vulkan_wrap(pl_gpu gpu, const struct pl_vulkan_wrap_params *params)
         .user_data      = params->user_data,
         .debug_tag      = params->debug_tag,
     };
+    if (ycbcr)
+        tex->sampler_signature = ycbcr->signature;
 
     // Mask out capabilities not permitted by the `pl_fmt`
 #define MASK(field, cap)                                                        \
@@ -1425,7 +1725,7 @@ pl_tex pl_vulkan_wrap(pl_gpu gpu, const struct pl_vulkan_wrap_params *params)
         tex_vk->planes[i] = PL_PRIV(plane);
     }
 
-    if (!vk_init_image(gpu, tex, PL_DEF(params->debug_tag, "wrapped")))
+    if (!vk_init_image(gpu, tex, ycbcr, PL_DEF(params->debug_tag, "wrapped")))
         goto error;
 
     return tex;

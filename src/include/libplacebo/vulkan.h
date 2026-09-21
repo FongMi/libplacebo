@@ -360,6 +360,11 @@ struct pl_vulkan_swapchain_params {
     // the "suboptimal" status indefinitely.
     bool allow_suboptimal;
 
+    // Do not request VK_IMAGE_USAGE_STORAGE_BIT for swapchain images. This
+    // may allow the presentation engine to choose a more compositable image
+    // layout at the cost of preventing direct compute shader output.
+    bool disable_storage;
+
     // Disable high-bit (10 or more) SDR formats. May help work around buggy
     // drivers which don't dither properly when outputting high bit depth
     // SDR backbuffers to 8-bit screens.
@@ -483,6 +488,8 @@ PL_API extern const VkPhysicalDeviceFeatures2 pl_vulkan_required_features;
 // VkDevice intact.
 PL_API pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *params);
 
+struct pl_vulkan_ycbcr_params;
+
 struct pl_vulkan_wrap_params {
     // The image itself. It *must* be usable concurrently by all of the queue
     // family indices listed in `pl_vulkan->queues`. Note that this requires
@@ -495,7 +502,8 @@ struct pl_vulkan_wrap_params {
     // Which aspect of `image` to wrap. Only useful for wrapping individual
     // sub-planes of planar images. If left as 0, it defaults to the entire
     // image (i.e. the union of VK_IMAGE_ASPECT_PLANE_N_BIT for planar formats,
-    // and VK_IMAGE_ASPECT_COLOR_BIT otherwise).
+    // and VK_IMAGE_ASPECT_COLOR_BIT otherwise). YCbCr conversion requires 0
+    // or VK_IMAGE_ASPECT_COLOR_BIT.
     VkImageAspectFlags aspect;
 
     // The image's dimensions (unused dimensions must be 0)
@@ -504,17 +512,51 @@ struct pl_vulkan_wrap_params {
     int depth;
 
     // The image's format. libplacebo will try to map this to an equivalent
-    // pl_fmt. If no compatible pl_fmt is found, wrapping will fail.
+    // pl_fmt. If no compatible pl_fmt is found, wrapping will fail. When
+    // `ycbcr` is set, this may be a concrete multi-planar format or
+    // VK_FORMAT_UNDEFINED for an Android external format.
     VkFormat format;
 
     // The usage flags the image was created with. libplacebo will set the
     // pl_tex capabilities to include whatever it can, as determined by the set
-    // of enabled usage flags.
+    // of enabled usage flags. For YCbCr images this must exactly match the
+    // image creation usage so libplacebo can query descriptor requirements.
     VkImageUsageFlags usage;
 
     // See `pl_tex_params`
     void *user_data;
     pl_debug_tag debug_tag;
+
+    // Optional YCbCr sampling configuration. When set, the wrapped image is
+    // exposed as a normalized four-component texture backed by an immutable
+    // VkSamplerYcbcrConversion sampler. The selected conversion model
+    // determines whether shaders receive converted RGB or reconstructed source
+    // components. The pointed-to data is consumed during this call and does
+    // not need to remain alive afterwards.
+    const struct pl_vulkan_ycbcr_params *ycbcr;
+};
+
+// Supports both sample modes with matching image views when linear chroma
+// filtering is supported but separate reconstruction filtering is not.
+#define PL_HAVE_VULKAN_YCBCR_COUPLED_FILTERS 1
+
+struct pl_vulkan_ycbcr_params {
+    // Android external-format identifier. Must be non-zero exactly when the
+    // wrapped image format is VK_FORMAT_UNDEFINED.
+    uint64_t external_format;
+    VkComponentMapping components;
+    VkSamplerYcbcrModelConversion model;
+    VkSamplerYcbcrRange range;
+    VkChromaLocation x_chroma_offset;
+    VkChromaLocation y_chroma_offset;
+    // With linear chroma filtering and no separate reconstruction filter,
+    // nearest sampling uses a conversion with nearest chroma filtering.
+    VkFilter chroma_filter;
+    bool separate_reconstruction_filter;
+    bool force_explicit_reconstruction;
+
+    // Effective component precision of the samples returned to shaders.
+    int sample_depth;
 };
 
 #define pl_vulkan_wrap_params(...) (&(struct pl_vulkan_wrap_params) {   \

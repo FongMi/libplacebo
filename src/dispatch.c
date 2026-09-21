@@ -903,11 +903,32 @@ static struct pass *finalize_pass(pl_dispatch dp, pl_shader sh,
     // Place and fill in the descriptors
     const int num_descs = sh->descs.num;
     int binding[PL_DESC_TYPE_COUNT] = {0};
+    int immutable_binding = num_descs;
     params.num_descriptors = num_descs;
     params.descriptors = pl_calloc_ptr(tmp, num_descs, params.descriptors);
     for (int i = 0; i < num_descs; i++) {
         struct pl_desc *desc = &params.descriptors[i];
         *desc = sh->descs.elem[i].desc;
+        if (desc->type == PL_DESC_SAMPLED_TEX) {
+            const struct pl_shader_desc *sd = &sh->descs.elem[i];
+            pl_tex tex = sd->binding.object;
+            desc->sampler_signature = tex->sampler_signature;
+            if (desc->sampler_signature) {
+                desc->address_mode = sd->binding.address_mode;
+                desc->sample_mode = sd->binding.sample_mode;
+                // Keep immutable samplers outside the ordinary binding range.
+                // Even the last input must produce different shader code
+                // when switching between ordinary and immutable samplers.
+                desc->binding = immutable_binding++;
+                pl_hash_merge(&pass->signature, (uint64_t) i);
+                pl_hash_merge(&pass->signature, desc->sampler_signature);
+                pl_hash_merge(&pass->signature,
+                              (uint64_t) desc->address_mode);
+                pl_hash_merge(&pass->signature,
+                              (uint64_t) desc->sample_mode);
+                continue;
+            }
+        }
         desc->binding = binding[pl_desc_namespace(dp->gpu, desc->type)]++;
     }
 

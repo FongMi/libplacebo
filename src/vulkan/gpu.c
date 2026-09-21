@@ -261,8 +261,15 @@ static void vk_gpu_destroy(pl_gpu gpu)
         for (enum pl_tex_address_mode a = 0; a < PL_TEX_ADDRESS_MODE_COUNT; a++)
             vk->DestroySampler(vk->dev, p->samplers[s][a], PL_VK_ALLOC);
     }
+    while (p->ycbcr_samplers) {
+        struct vk_ycbcr_sampler *sampler = p->ycbcr_samplers;
+        p->ycbcr_samplers = sampler->next;
+        vk_ycbcr_sampler_destroy(vk, sampler);
+        pl_free(sampler);
+    }
 
     pl_spirv_destroy(&p->spirv);
+    pl_mutex_destroy(&p->ycbcr_lock);
     pl_mutex_destroy(&p->recording);
     pl_free((void *) gpu);
 }
@@ -424,6 +431,7 @@ pl_gpu pl_gpu_create_vk(struct vk_ctx *vk)
 
     struct pl_vk *p = PL_PRIV(gpu);
     pl_mutex_init(&p->recording);
+    pl_mutex_init(&p->ycbcr_lock);
     p->vk = vk;
     p->impl = pl_fns_vk;
     p->spirv = pl_spirv_create(vk->log, get_spirv_version(vk));
