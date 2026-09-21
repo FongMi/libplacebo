@@ -255,6 +255,31 @@ static const struct gl_format formats_basic_vertex[] = {
     {GL_RGBA32F,        RGBA,  FLT, FMT("rgba32f", 32, FLOAT, V)},
 };
 
+// Some GLES drivers advertise texture_norm16 without framebuffer support.
+static bool probe_gles_framebuffer(pl_gpu gpu, GLenum ifmt)
+{
+    const gl_funcs *gl = gl_funcs_get(gpu);
+    GLint prev_tex, prev_fbo;
+    gl->GetIntegerv(GL_TEXTURE_BINDING_2D, &prev_tex);
+    gl->GetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &prev_fbo);
+
+    GLuint tex, fbo;
+    gl->GenTextures(1, &tex);
+    gl->BindTexture(GL_TEXTURE_2D, tex);
+    gl->TexStorage2D(GL_TEXTURE_2D, 1, ifmt, 1, 1);
+    gl->GenFramebuffers(1, &fbo);
+    gl->BindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    gl->FramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                             GL_TEXTURE_2D, tex, 0);
+    GLenum status = gl->CheckFramebufferStatus(GL_READ_FRAMEBUFFER);
+
+    gl->BindFramebuffer(GL_READ_FRAMEBUFFER, prev_fbo);
+    gl->BindTexture(GL_TEXTURE_2D, prev_tex);
+    gl->DeleteFramebuffers(1, &fbo);
+    gl->DeleteTextures(1, &tex);
+    return status == GL_FRAMEBUFFER_COMPLETE;
+}
+
 static void add_format(pl_gpu pgpu, const struct gl_format *gl_fmt)
 {
     struct pl_gpu_t *gpu = (struct pl_gpu_t *) pgpu;
@@ -264,6 +289,14 @@ static void add_format(pl_gpu pgpu, const struct gl_format *gl_fmt)
     const struct gl_format **fmtp = PL_PRIV(fmt);
     *fmt = gl_fmt->tmpl;
     *fmtp = gl_fmt;
+
+    if (p->gles_ver >= 30 && fmt->type == PL_FMT_UNORM &&
+        fmt->component_depth[0] == 16 && (fmt->caps & PL_FMT_CAP_RENDERABLE) &&
+        !probe_gles_framebuffer(gpu, gl_fmt->ifmt))
+    {
+        PL_DEBUG(gpu, "GLES texture format %s is not framebuffer complete", fmt->name);
+        fmt->caps &= ~(PL_FMT_CAP_RENDERABLE | PL_FMT_CAP_BLITTABLE);
+    }
 
     // Calculate the host size and number of components
     switch (gl_fmt->fmt) {
