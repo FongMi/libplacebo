@@ -31,7 +31,11 @@ lavc = dependency('libavcodec', required: false)
 lavf = dependency('libavformat', required: false)
 libav_found = lavu.found() and lavc.found() and lavf.found()
 if libav_found
-  ts += { 'test': 'libav.c', 'deps': [lavu, lavc, lavf, tdep_shared] }
+  deps = [lavu, lavc, lavf, tdep_shared]
+  if components.get('vulkan')
+    deps += vulkan_headers
+  endif
+  ts += { 'test': 'libav.c', 'deps': deps }
 endif
 
 foreach t : ts
