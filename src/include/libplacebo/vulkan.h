@@ -381,6 +381,18 @@ struct pl_vulkan_swapchain_params {
     // be used to prefer formats with higher color bit depth. This is a hint,
     // if no matching format is found, lower bit depths will be accepted.
     uint8_t color_bits;
+
+    // Render with the surface's current pure rotation (0/90/180/270 degrees)
+    // already applied. Unsupported mirrored or inherited transforms fail.
+    // Defaults to false, preserving the unrotated framebuffer convention.
+    //
+    // With this enabled, pl_swapchain_resize takes and returns logical display
+    // dimensions; the framebuffer's storage dimensions may be transposed.
+    // Call resize on orientation changes even if the logical size is unchanged.
+    // A zero dimension retains the usual current/unknown-size query semantics.
+    // Render using pl_swapchain_frame.rotation (or pl_frame_from_swapchain),
+    // and account for target rotation when setting an aspect-preserving crop.
+    bool pre_rotate;
 };
 
 #define pl_vulkan_swapchain_params(...) (&(struct pl_vulkan_swapchain_params) { __VA_ARGS__ })
@@ -396,6 +408,28 @@ PL_API pl_swapchain pl_vulkan_create_swapchain(pl_vulkan vk,
 // as being suboptimal (VK_SUBOPTIMAL_KHR). This might be of use to clients
 // who have `params->allow_suboptimal` enabled.
 PL_API bool pl_vulkan_swapchain_suboptimal(pl_swapchain sw);
+
+#define PL_HAVE_VULKAN_PRESENTATION_FEEDBACK 1
+
+struct pl_vulkan_presentation_feedback {
+    uint64_t generation;
+    uint64_t latest_submit_id;
+    uint64_t latest_submit_begin_ns;
+    uint64_t matched_submit_id;
+    uint64_t matched_submit_begin_ns;
+    uint64_t actual_present_ns;
+};
+
+// Poll available presentation feedback without waiting for presentation. Only
+// Vulkan swapchains are supported. Call outside the start_frame/submit_frame
+// lock pair. Times use CLOCK_MONOTONIC on Linux/Android, not pl_clock_now().
+// Returns false and zeroes out when unsupported or no usable matched timing is
+// available. The generation changes on
+// recreation; IDs identify submissions, not display refreshes. Missing timing
+// does not imply a dropped frame. The latest matched observation is historical,
+// and may be reused across calls; callers own any presentation-time prediction.
+PL_API bool pl_vulkan_get_presentation_feedback(pl_swapchain sw,
+                                struct pl_vulkan_presentation_feedback *out);
 
 // Vulkan interop API, for sharing a single VkDevice (and associated vulkan
 // resources) directly with the API user. The use of this API is a bit sketchy

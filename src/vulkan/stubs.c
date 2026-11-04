@@ -70,6 +70,13 @@ bool pl_vulkan_swapchain_suboptimal(pl_swapchain sw)
     pl_unreachable();
 }
 
+bool pl_vulkan_get_presentation_feedback(pl_swapchain sw,
+                                struct pl_vulkan_presentation_feedback *out)
+{
+    *out = (struct pl_vulkan_presentation_feedback) {0};
+    return false;
+}
+
 pl_vulkan pl_vulkan_import(pl_log log, const struct pl_vulkan_import_params *params)
 {
     pl_fatal(log, "libplacebo compiled without Vulkan support!");
