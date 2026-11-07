@@ -74,6 +74,33 @@ static void vulkan_interop_tests(pl_vulkan pl_vk,
     }
 }
 
+static void vulkan_mapped_buffer_pool_test(pl_gpu gpu)
+{
+    const struct pl_buf_params params = {
+        .size = 1 << 20,
+        .host_mapped = true,
+    };
+    pl_buf first = pl_buf_create(gpu, &params);
+    pl_buf second = pl_buf_create(gpu, &params);
+    REQUIRE(first && first->data);
+    REQUIRE(second && second->data);
+
+    const struct pl_buf_vk *first_vk = PL_PRIV(first);
+    const struct pl_buf_vk *second_vk = PL_PRIV(second);
+    REQUIRE_CMP((VkDeviceSize) second_vk->mem.shared_mem.size, ==,
+                second_vk->mem.size, PRIu64);
+
+    VkDeviceMemory memory = first_vk->mem.vkmem;
+    pl_buf_destroy(gpu, &first);
+    pl_buf reused = pl_buf_create(gpu, &params);
+    REQUIRE(reused && reused->data);
+    const struct pl_buf_vk *reused_vk = PL_PRIV(reused);
+    REQUIRE(reused_vk->mem.vkmem == memory);
+
+    pl_buf_destroy(gpu, &reused);
+    pl_buf_destroy(gpu, &second);
+}
+
 static void vulkan_texture_hold_test(pl_vulkan vk)
 {
     pl_gpu gpu = vk->gpu;
@@ -281,6 +308,7 @@ int main()
         if (!vk)
             continue;
 
+        vulkan_mapped_buffer_pool_test(vk->gpu);
         gpu_shader_tests(vk->gpu);
         vulkan_swapchain_tests(vk, surf);
 
