@@ -798,6 +798,13 @@ void pl_vk_print_heap(pl_gpu gpu, enum pl_log_level lev)
     vk_malloc_print_stats(vk->ma, lev);
 }
 
+static bool vk_tex_prefer_linear(pl_tex tex)
+{
+    const struct pl_tex_vk *tex_vk = PL_PRIV(tex);
+    // This view switches both luma and chroma to nearest filtering.
+    return tex_vk->ycbcr_nearest_view != VK_NULL_HANDLE;
+}
+
 static const struct pl_gpu_fns pl_fns_vk = {
     .destroy                = vk_gpu_destroy,
     .tex_create             = vk_tex_create,
@@ -808,6 +815,7 @@ static const struct pl_gpu_fns pl_fns_vk = {
     .tex_upload             = vk_tex_upload,
     .tex_download           = vk_tex_download,
     .tex_poll               = vk_tex_poll,
+    .tex_prefer_linear      = vk_tex_prefer_linear,
     .buf_create             = vk_buf_create,
     .buf_destroy            = vk_buf_deref,
     .buf_write              = vk_buf_write,

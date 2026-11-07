@@ -91,6 +91,7 @@ struct pl_shader_t {
     PL_ARRAY(pl_shader_obj) obj;
     bool failed;
     bool mutable;
+    bool opaque; // contains code with unknown or coordinate-dependent replay
     ident_t name;
     enum pl_shader_sig input, output;
     int output_w;
@@ -118,6 +119,13 @@ struct pl_shader_t {
     // cached result of `pl_shader_finalize`
     struct pl_shader_res result;
 };
+
+// Private, synchronous snapshot of a replayable built-in color prefix.
+// Descriptor resources retain their existing caller-owned lifetime.
+bool sh_can_snapshot(pl_shader sh);
+// dst must be a distinct caller-owned shader; reset on success, untouched on
+// failure. Its dispatch owner remains responsible for returning it to the pool.
+bool sh_snapshot(pl_shader src, pl_shader dst);
 
 // Free temporary resources associated with a shader. Normally called by
 // pl_shader_reset(), but used internally to reduce memory waste.
@@ -259,12 +267,14 @@ bool sh_require(pl_shader sh, enum pl_shader_sig insig, int w, int h);
 struct pl_dovi_metadata;
 
 // Add the NLQ-decoded enhancement-layer residual to the (already reshaped)
-// base layer. `el_signal` names a no-arg function (typically produced by
-// `sh_subpass`) returning a vec4 whose `.rgb` holds the EL sample codes at the
-// current output coordinate. No-op if `data` is NULL or `data->nlq_active` is
-// false.
+// base layer. `el_codes` is a vec3 of resampled EL codes at the current
+// output coordinate. No-op if `data` is NULL or `data->nlq_active` is false.
 void sh_dovi_compose_nlq(pl_shader sh, const struct pl_dovi_metadata *data,
-                         ident_t el_signal);
+                         ident_t el_codes);
+
+struct pl_color_decode_args;
+void sh_decode_color(pl_shader sh, const struct pl_color_decode_args *args,
+                     bool linear_dovi);
 
 ident_t sh_pq_eotf(pl_shader sh, int comps);
 ident_t sh_pq_eotf_inv(pl_shader sh, int comps);
@@ -283,6 +293,7 @@ enum pl_shader_obj_type {
     PL_SHADER_OBJ_FILM_GRAIN,
     PL_SHADER_OBJ_RESHAPE,
     PL_SHADER_OBJ_MOTION,
+    PL_SHADER_OBJ_PEAK,
 };
 
 struct pl_shader_obj_t {
@@ -318,6 +329,55 @@ static inline void *sh_lookup_obj(pl_shader_obj obj, enum pl_shader_obj_type typ
 
 #define SH_OBJ_LOOKUP(obj, type, t) \
     ((t*) sh_lookup_obj(obj, type))
+
+// Raw per-source peak statistics. PQ fields retain the detector's native
+// quantization; active_ratio is needed by scene-change hysteresis.
+struct sh_peak_result {
+    float avg_pq, max_pq;
+    float scene_avg_pq, scene_max_pq;
+    float max_y_pq;
+    float active_ratio;
+};
+
+enum sh_peak_status {
+    SH_PEAK_ERROR = -1,
+    SH_PEAK_PENDING,
+    SH_PEAK_READY,
+};
+
+struct pl_color_space;
+struct pl_hdr_metadata;
+struct pl_peak_detect_params;
+bool sh_peak_params_equal(const struct pl_peak_detect_params *a,
+                           const struct pl_peak_detect_params *b);
+
+// One-shot measurement, owned by one source record. Destroy the object when
+// that source/measurement policy expires. Retrieval is immutable after READY;
+// it never advances a temporal history. Pending/error leave `out` untouched.
+bool sh_measure_peak(pl_shader sh, struct pl_color_space csp,
+                     pl_shader_obj *state,
+                     const struct pl_peak_detect_params *params);
+enum sh_peak_status sh_get_peak_measurement(pl_shader_obj state, bool wait,
+                                            struct sh_peak_result *out);
+
+// Advance exactly once per source, in source order. A zero history is empty.
+void sh_peak_smooth(struct sh_peak_result *history,
+                    const struct sh_peak_result *sample,
+                    const struct pl_peak_detect_params *params);
+bool sh_peak_metadata(const struct sh_peak_result *result,
+                      struct pl_hdr_metadata *out);
+
+// Select a presentation snapshot without advancing history or discarding
+// pending legacy measurements. NULL selects an empty snapshot.
+bool sh_color_map_set_peak(pl_gpu gpu, pl_shader_obj *state,
+                           const struct sh_peak_result *result);
+
+struct pl_color_map_params;
+struct pl_color_map_args;
+// Keep the target's tone/gamut adaptation, but leave the result in normalized
+// display-linear light instead of applying the target transfer function.
+void sh_color_map_to_linear(pl_shader sh, const struct pl_color_map_params *params,
+                            const struct pl_color_map_args *args);
 
 // Initializes a PRNG. The resulting string will directly evaluate to a
 // pseudorandom, uniformly distributed vec3 from [0.0,1.0). Since this

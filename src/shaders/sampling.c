@@ -295,8 +295,8 @@ bool pl_shader_sample_nearest(pl_shader sh, const struct pl_sample_src *src)
         return false;
 
     sh_describe(sh, "nearest");
-    GLSL("// pl_shader_sample_nearest                           \n"
-         "vec4 color = vec4("$") * textureLod("$", "$", 0.0);   \n",
+    GLSL("// pl_shader_sample_nearest                                  \n"
+         "vec4 color = vec4("$") * vec4(textureLod("$", "$", 0.0));   \n",
          SH_FLOAT(scale), tex, pos);
     return true;
 }

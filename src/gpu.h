@@ -60,6 +60,8 @@ struct pl_gpu_fns {
     GPU_PFN(tex_upload);
     GPU_PFN(tex_download);
     GPU_PFN(tex_poll); // optional: if NULL, textures are always free to use
+    // Optional: nearest sampling at texel centers would change reconstruction.
+    bool (*tex_prefer_linear)(pl_tex);
     GPU_PFN(buf_create);
     GPU_PFN(buf_write);
     GPU_PFN(buf_read);
