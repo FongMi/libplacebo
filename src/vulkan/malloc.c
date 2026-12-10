@@ -744,7 +744,12 @@ static struct vk_slab *pool_get_page(struct vk_malloc *ma, struct vk_pool *pool,
     // Otherwise, allocate a new vk_slab and append it to the list.
     VkDeviceSize slab_size = slab_pages * pagesize;
     pl_static_assert(MINIMUM_SLAB_SIZE <= PAGE_SIZE_ALIGN * MAXIMUM_PAGE_COUNT);
-    const VkDeviceSize max_slab_size = ma->maximum_page_size * MINIMUM_PAGE_COUNT;
+    VkDeviceSize max_slab_size = ma->maximum_page_size * MINIMUM_PAGE_COUNT;
+    // Large host-visible pages already amortize the allocation overhead.
+    // Grow them on demand rather than reserving mapped pages speculatively.
+    if ((pool->params.required & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+        pagesize >= MINIMUM_SLAB_SIZE)
+        max_slab_size = pagesize;
     pl_assert(pagesize <= ma->maximum_page_size);
     slab_size = PL_CLAMP(slab_size, MINIMUM_SLAB_SIZE, max_slab_size);
     slab_pages = slab_size / pagesize;
