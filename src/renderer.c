@@ -1892,7 +1892,8 @@ static pl_fmt merge_fmt(struct pass_state *pass, const struct img *a,
 
     // Only return formats that support all relevant caps of both formats
     const enum pl_fmt_caps mask = PL_FMT_CAP_SAMPLEABLE | PL_FMT_CAP_LINEAR;
-    enum pl_fmt_caps req_caps = (fmta->caps & mask) | (fmtb->caps & mask);
+    enum pl_fmt_caps req_caps = PL_FMT_CAP_RENDERABLE | (fmta->caps & mask) |
+                                (fmtb->caps & mask);
     enum pl_fmt_type req_type = fmta->type;
 
     // If we have integer formats on input, convert now to FBO format.
