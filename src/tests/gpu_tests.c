@@ -1730,6 +1730,31 @@ static void pl_render_tests(pl_gpu gpu)
     pl_frames_infer_mix(rr, &mix, &inferred_target, &inferred_image);
     REQUIRE(pl_render_image_mix(rr, &mix, &target, &mix_params));
 
+    // A wide sinc filter can use all seventeen input frames.
+    enum { WIDE_MIX_FRAMES = 17 };
+    const struct pl_frame *wide_frames[WIDE_MIX_FRAMES];
+    uint64_t wide_signatures[WIDE_MIX_FRAMES];
+    double wide_timestamps[WIDE_MIX_FRAMES];
+    for (int i = 0; i < WIDE_MIX_FRAMES; i++) {
+        wide_frames[i] = &image;
+        wide_signatures[i] = i + 1;
+        wide_timestamps[i] = i - WIDE_MIX_FRAMES / 2;
+    }
+    struct pl_filter_config wide_filter = pl_filter_sinc;
+    wide_filter.radius = 6.5f;
+    wide_filter.blur = 1.3f;
+    struct pl_render_params wide_params = { .frame_mixer = &wide_filter };
+    mix = (struct pl_frame_mix) {
+        .num_frames = WIDE_MIX_FRAMES,
+        .frames = wide_frames,
+        .signatures = wide_signatures,
+        .timestamps = wide_timestamps,
+        .vsync_duration = 24.0 / 60.0,
+    };
+    pl_renderer wide_renderer = pl_renderer_create(gpu->log, gpu);
+    REQUIRE(pl_render_image_mix(wide_renderer, &mix, &target, &wide_params));
+    pl_renderer_destroy(&wide_renderer);
+
     // Test mixer queue
 #define NUM_MIX_FRAMES 20
     const float frame_duration = 1.0 / 24.0;

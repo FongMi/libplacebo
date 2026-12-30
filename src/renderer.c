@@ -4632,7 +4632,7 @@ static struct params_info render_params_info(const struct pl_render_params *para
     return info;
 }
 
-#define MAX_MIX_FRAMES 16
+#define MAX_CUSTOM_MIX_FRAMES 16
 
 // Do not interpolate two frames that are more `MAX_INTERP_SPAN` frame durations
 // away from each other, as this likely resulted from a seek, dropped frames, or
@@ -4773,7 +4773,7 @@ static bool render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
 
     if (custom) {
         require(texture_mixer ? !!texture_mixer->mix : !!shader_mixer->mix);
-        require(images->num_frames <= MAX_MIX_FRAMES);
+        require(images->num_frames <= MAX_CUSTOM_MIX_FRAMES);
         require(isfinite(images->vsync_duration));
         if ((!source && params->peak_detect_params) || params->force_low_bit_depth_fbos ||
             (params->lut && params->lut_type == PL_LUT_CONVERSION) ||
@@ -4842,15 +4842,26 @@ static bool render_image_mix(pl_renderer rr, const struct pl_frame_mix *images,
     if (!out_w || !out_h)
         goto fallback;
 
+    struct cached_frame frame_storage[MAX_CUSTOM_MIX_FRAMES];
+    float weight_storage[MAX_CUSTOM_MIX_FRAMES];
+    struct cached_frame *frames = frame_storage;
+    float *weights = weight_storage;
+
+    // Wide built-in filters may select more frames than the custom mixer API.
+    if (images->num_frames > MAX_CUSTOM_MIX_FRAMES) {
+        frames = pl_calloc_ptr(pass.tmp, images->num_frames, frames);
+        weights = pl_calloc_ptr(pass.tmp, images->num_frames, weights);
+        if (!frames || !weights)
+            goto fallback;
+    }
+
     // Jumped back to when frame interpolation fails late. This sets
     // PL_RENDER_ERR_FRAME_INTERPOLATION first, so `interp` is false on restart
     // and the frames are selected for `frame_mixer` instead.
 restart: ;
     int fidx = 0;
-    struct cached_frame frames[MAX_MIX_FRAMES];
-    float weights[MAX_MIX_FRAMES];
     float wsum = 0.0;
-    struct pl_rendered_frame rendered[MAX_MIX_FRAMES];
+    struct pl_rendered_frame rendered[MAX_CUSTOM_MIX_FRAMES];
     int reference = -1;
     uint64_t view_hash = pl_var_hash(pass.acquired_target.crop);
     pl_hash_merge(&view_hash, pl_var_hash(target->rotation));
@@ -5213,7 +5224,7 @@ inter_pass_error:
                 goto fail;
         }
 
-        pl_assert(fidx < MAX_MIX_FRAMES);
+        pl_assert(fidx < images->num_frames);
         frames[fidx] = *f;
         if (custom) {
             rendered[fidx] = (struct pl_rendered_frame) {
